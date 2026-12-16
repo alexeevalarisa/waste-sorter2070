@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>АСРиСО — распознавание и сортировка отходов</title>
+<style>
+  body{font-family:sans-serif;background:#111;color:#eee;text-align:center;margin:0;padding:10px}
+  h1{font-size:1.15em}
+  #wrap{position:relative;width:100%;max-width:480px;margin:0 auto}
+  video{width:100%;border-radius:12px;background:#000;display:block}
+  #box{position:absolute;left:15%;top:20%;width:70%;height:60%;border:3px dashed #0f0;border-radius:8px;pointer-events:none}
+  #label{font-size:2.2em;font-weight:bold;margin:12px 0;min-height:1.3em;color:#888}
+  button{font-size:1.05em;padding:11px 16px;margin:5px;border:none;border-radius:10px;cursor:pointer}
+  #startBtn{background:#28a745;color:#fff}
+  #status{font-size:.85em;color:#aaa;margin-top:8px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>♻️ Автоматизированная система распознавания<br>и сортировки отходов</h1>
+<div id="wrap">
+  <video id="video" autoplay playsinline muted></video>
+  <div id="box"></div>
+</div>
+<div id="label">—</div>
+<button id="startBtn" onclick="start()">▶ Начать распознавание</button>
+<div id="status"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+<script>
+const video   = document.getElementById('video');
+const labelEl = document.getElementById('label');
+const statusEl= document.getElementById('status');
+
+let model = null, clsModel = null, effModel = null, running = false;
+let lastSent = '', lastPred = '', stableCount = 0, cooldownUntil = 0;
+
+// ---------- связь с ESP32 ----------
+// если страница открыта с самой платы (локальный IP/localhost) - шлем напрямую,
+// если с github.io - через облачный MQTT-брокер
+const ON_BOARD = ['localhost','127.0.0.1','192.168.','10.','172.'].some(p => location.hostname.indexOf(p) === 0);
+const MQTT_TOPIC = 'waste_sorter/cmd';
+let mqttClient = null;
+if (!ON_BOARD) {
+  try {
+    mqttClient = mqtt.connect('wss://broker.emqx.io:8084/mqtt');
+    mqttClient.on('error', () => {});
+  } catch(e) {}
+}
+
+let sending = false;
+function sendCmd(t) {
+  if (sending) return;
+  sending = true;
+  if (ON_BOARD) {
+    fetch('/cmd?type=' + t).finally(() => { sending = false; });
+  } else if (mqttClient && mqttClient.connected) {
+    mqttClient.publish(MQTT_TOPIC, t, () => { sending = false; });
+  } else {
+    sending = false;
+  }
+}
+
+const COCO_ID = {40:'bottle',41:'wine glass',42:'cup',46:'bowl',47:'banana',48:'apple',49:'sandwich',
+  50:'orange',51:'broccoli',52:'carrot',59:'potted plant',74:'book',76:'vase'};
+const CLASS_MAP = {
+  bottle:'GLASS', 'wine glass':'GLASS', cup:'GLASS', vase:'GLASS',
+  banana:'ORGANIC', apple:'ORGANIC', orange:'ORGANIC', broccoli:'ORGANIC', carrot:'ORGANIC',
+  sandwich:'ORGANIC', bowl:'ORGANIC', 'potted plant':'ORGANIC',
+  book:'PAPER'
+};
+const IMAP = {
+  'beer bottle':'GLASS','wine bottle':'GLASS','pop bottle':'GLASS','pill bottle':'GLASS',
+  'whiskey jug':'GLASS','beer glass':'GLASS','beaker':'GLASS','vase':'GLASS','goblet':'GLASS',
+  'banana':'ORGANIC','granny smith':'ORGANIC','orange':'ORGANIC','lemon':'ORGANIC','pear':'ORGANIC',
+  'fig':'ORGANIC','pineapple':'ORGANIC','strawberry':'ORGANIC','peach':'ORGANIC','apricot':'ORGANIC',
+  'pomegranate':'ORGANIC','custard apple':'ORGANIC','jackfruit':'ORGANIC','cucumber':'ORGANIC',
+  'zucchini':'ORGANIC','bell pepper':'ORGANIC','acorn squash':'ORGANIC','butternut squash':'ORGANIC',
+  'broccoli':'ORGANIC','cauliflower':'ORGANIC','cabbage':'ORGANIC','mushroom':'ORGANIC',
+  'book':'PAPER','notebook':'PAPER','envelope':'PAPER','paper towel':'PAPER',
+  'toilet tissue':'PAPER','book jacket':'PAPER','menu':'PAPER'
+};
+function mapIName(name){ const n=name.toLowerCase(); for (const k in IMAP) if(n.indexOf(k)>=0) return IMAP[k]; return null; }
+const NAMES = { GLASS:'СТЕКЛО 🍾', ORGANIC:'ОРГАНИКА 🍌', PAPER:'БУМАГА 📄' };
+
+function frameBrightness() {
+  const c = document.createElement('canvas');
+  c.width = 8; c.height = 8;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(video, 0, 0, 8, 8);
+  const d = ctx.getImageData(0,0,8,8).data;
+  let s = 0;
+  for (let i=0;i<d.length;i+=4) s += Math.max(d[i],d[i+1],d[i+2]);
+  return (s/(64*255));
+}
+
+async function tryLoad(fn){ try { return await fn(); } catch(e){ console.warn(e); return null; } }
+async function loadModel() {
+  if (!effModel){ statusEl.textContent = 'Загрузка...'; effModel = await tryLoad(() => tf.loadGraphModel('https://tfhub.dev/tensorflow/efficientdet/d0/1?tfjs')); }
+  if (!model)  { statusEl.textContent = 'Загрузка...'; model    = await tryLoad(() => cocoSsd.load({ base: 'mobilenet_v2' })); }
+  if (!clsModel){ statusEl.textContent = 'Загрузка...'; clsModel = await tryLoad(() => mobilenet.load({ version: 2, alpha: 1.0 })); }
+  if (effModel || model || clsModel) statusEl.textContent = '';
+  else { statusEl.textContent = 'Нет связи с интернетом, повтор...'; setTimeout(loadModel, 6000); }
+}
+loadModel();
+
+async function start() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    video.srcObject = stream;
+    await new Promise(res => { video.onloadedmetadata = res; });
+    try { await video.play(); } catch(e) { setTimeout(() => video.play().catch(()=>{}), 400); }
+    running = true;
+    document.getElementById('startBtn').style.display = 'none';
+    statusEl.textContent = '';
+    detectLoop();
+  } catch(e) { statusEl.textContent = 'Ошибка камеры'; }
+}
+
+async function detectEff() {
+  const img = tf.tidy(() => tf.image.resizeBilinear(tf.browser.fromPixels(video), [512, 512]).expandDims(0));
+  try {
+    const out = await effModel.executeAsync(img, ['detection_scores', 'detection_classes']);
+    const scores = await out[0].data();
+    const classes = await out[1].data();
+    out.forEach(t => t.dispose());
+    const items = [];
+    for (let i = 0; i < scores.length && i < 10; i++) {
+      if (scores[i] < 0.25) break;
+      const label = COCO_ID[Math.round(classes[i])];
+      if (!label) continue;
+      const b = CLASS_MAP[label];
+      if (b) items.push({ bin: b, score: scores[i] });
+    }
+    items.sort((a,b) => b.score - a.score);
+    return items.length ? items[0] : null;
+  } finally { img.dispose(); }
+}
+
+async function classifyVote() {
+  const v = frameBrightness();
+  const scale = v < 0.55 ? Math.min(1.9, 0.60 / Math.max(v, 0.15)) : 1.0;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const crops = [ [0.50, 0.50, 0.70], [0.50, 0.30, 0.45], [0.50, 0.70, 0.45] ];
+  const votes = { GLASS: 0, ORGANIC: 0, PAPER: 0 };
+  const c = document.createElement('canvas');
+  c.width = 224; c.height = 224;
+  const ctx = c.getContext('2d');
+  for (const [fx, fy, fs] of crops) {
+    const side = Math.min(vw, vh) * fs;
+    const x = vw*fx - side/2, y = vh*fy - side/2;
+    ctx.save();
+    ctx.filter = 'brightness(' + scale.toFixed(2) + ') saturate(1.25)';
+    ctx.drawImage(video, Math.max(x,0), Math.max(y,0), side, side, 0, 0, 224, 224);
+    ctx.restore();
+    try {
+      const preds = await clsModel.classify(c, 3);
+      for (const p of preds) {
+        const b = mapIName(p.className);
+        if (b && p.probability > 0.15) votes[b] += p.probability;
+      }
+    } catch(e) {}
+  }
+  let best = null, bestV = 0;
+  for (const k in votes) if (votes[k] > bestV) { bestV = votes[k]; best = k; }
+  return (best && bestV > 0.30) ? { bin: best, conf: bestV } : null;
+}
+
+function colorFallback() {
+  const c = document.createElement('canvas');
+  c.width = 8; c.height = 8;
+  const ctx = c.getContext('2d');
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw) return null;
+  ctx.drawImage(video, vw*0.25, vh*0.25, vw*0.5, vh*0.5, 0, 0, 8, 8);
+  const d = ctx.getImageData(0,0,8,8).data;
+  let r=0,g=0,b=0,n=d.length/4;
+  for (let q=0;q<d.length;q+=4){ r+=d[q]; g+=d[q+1]; b+=d[q+2]; }
+  r/=n; g/=n; b/=n;
+  const mx=Math.max(r,g,b), mn=Math.min(r,g,b);
+  const v = mx/255, s = mx>0 ? (mx-mn)/mx : 0;
+  let hue = 0;
+  if (s > 0.05) {
+    if (mx===r) hue = 60*(((g-b)/(mx-mn))%6);
+    else if (mx===g) hue = 60*((b-r)/(mx-mn)+2);
+    else hue = 60*((r-g)/(mx-mn)+4);
+    if (hue<0) hue+=360;
+  }
+  if (s < 0.18 && v > 0.45) return 'PAPER';
+  if (v < 0.30) return 'GLASS';
+  if (s >= 0.30 && ((hue>=10 && hue<=95) || (hue>95 && hue<=170) || hue<10)) return 'ORGANIC';
+  if (s < 0.22 && v >= 0.40) return 'PAPER';
+  return null;
+}
+
+async function detectLoop() {
+  if (!running) return;
+  let bin = null, conf = 0;
+  try {
+    if (effModel) { const r = await detectEff(); if (r) { bin = r.bin; conf = r.score; } }
+    if (!bin && model) {
+      const preds = await model.detect(video, 10, 0.25);
+      if (preds.length) {
+        preds.sort((a,b)=>b.score-a.score);
+        for (const p of preds) {
+          const b = CLASS_MAP[p.class];
+          if (b && p.score > 0.25) { bin = b; conf = p.score; break; }
+        }
+      }
+    }
+    if (!bin && clsModel) { const r = await classifyVote(); if (r) { bin = r.bin; conf = r.conf; } }
+    if (!bin) { bin = colorFallback(); if (bin) conf = 0.6; }
+    if (bin && conf > 0.25) {
+      if (bin === lastPred) stableCount++; else { stableCount = 1; lastPred = bin; }
+      if (stableCount >= 3 && bin !== lastSent && Date.now() > cooldownUntil) {
+        lastSent = bin; cooldownUntil = Date.now() + 2500;
+        labelEl.textContent = NAMES[bin]; labelEl.style.color = '#0f0';
+        sendCmd(bin);
+        setTimeout(()=>{ lastSent=''; labelEl.style.color='#888'; }, 2600);
+      }
+    } else { lastPred=''; stableCount=0; }
+  } catch(e) {}
+  setTimeout(detectLoop, 300);
+}
+</script>
+</body>
+</html>
